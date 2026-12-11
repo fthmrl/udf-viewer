@@ -16,6 +16,9 @@ let YENILIKLER: [Int: [String]] = [
         "Tablo sütunları evraktaki genişliklerle gösterilir."],
     4: ["Uygulama kimliği com.fthmrl.udfviewer oldu; Hızlı Bakış eskisi gibi çalışır."],
     5: ["Güncellemeler yalnız GitHub'dan denetlenir; uygulama artık OneDrive'a erişmez, bu yüzden OneDrive izni sormaz."],
+    6: ["Hizalama düzeltildi: sekmeyle hizalanan satırlar (DOSYA NO : ..., DAVACI : ... gibi) evraktaki durak noktalarıyla, durak tanımı yoksa UYAP'taki gibi 72 puntoluk adımlarla hizalanır; sağa ve ortaya hizalı duraklar da desteklenir.",
+        "Asılı girinti (Hanging) ve satır aralığı uygulanır; satır yüksekliği paragraftaki yazı puntosuna göre hesaplanır.",
+        "İlk sayfadaki antet (logo) gösterilir ve resimler evraktaki boyutuyla çıkar."],
 ]
 
 let uygulamaYolu = Bundle.main.bundleURL

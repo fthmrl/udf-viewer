@@ -1,5 +1,6 @@
 import Foundation
 import Compression
+import CoreText
 
 // UYAP .udf belgesini biçimli HTML'e çevirir (antet, kalın/italik/altı çizili, hizalama, sekmeler, tablolar).
 // .udf bir zip paketidir; içindeki content.xml metni tek parça tutar, biçim öğeleri metne konumla bağlanır.
@@ -187,33 +188,118 @@ struct UDFBelge {
         return out
     }
 
+    /// Parçanın yazı özellikleri: (ailesi, punto, kalın, italik). Ölçüm ve CSS aynı kuralı kullanır.
+    func yazi(_ cs: [String: String]) -> (aile: String, punto: Double, kalin: Bool, italik: Bool) {
+        let f = cs["family"] ?? ""
+        return (f.isEmpty || f == "Dialog" || f == "Editor" ? "Times New Roman" : f,
+                sayi(cs["size"]) ?? 12, cs["bold"] == "true", cs["italic"] == "true")
+    }
+
+    /// Metnin satırdaki genişliği (punto); sekme duraklarının yerini hesaplamak için.
+    func genislik(_ t: String, _ cs: [String: String]) -> Double {
+        if t.isEmpty { return 0 }
+        let y = yazi(cs)
+        var f = CTFontCreateWithName(y.aile as CFString, CGFloat(y.punto), nil)
+        var ozellik: CTFontSymbolicTraits = []
+        if y.kalin { ozellik.insert(.traitBold) }
+        if y.italik { ozellik.insert(.traitItalic) }
+        if !ozellik.isEmpty, let g = CTFontCreateCopyWithSymbolicTraits(f, CGFloat(y.punto), nil, ozellik, ozellik) { f = g }
+        let a = NSAttributedString(string: t, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): f])
+        return Double(CTLineGetTypographicBounds(CTLineCreateWithAttributedString(a), nil, nil, nil))
+    }
+
+    /// "18.0:0:0,69.0:2:0" -> [(konum, hiza)]; hiza 0 sol, 1 sağ, 2 orta, 3 ondalık
+    func duraklar(_ s: String?) -> [(Double, Int)] {
+        (s ?? "").split(separator: ",").compactMap { d -> (Double, Int)? in
+            let a = d.split(separator: ":", omittingEmptySubsequences: false)
+            guard let k = sayi(a.first.map(String.init)) else { return nil }
+            return (k, a.count > 1 ? Int(a[1].trimmingCharacters(in: .whitespaces)) ?? 0 : 0)
+        }.sorted { $0.0 < $1.0 }
+    }
+
     func paragraf(_ p: XMLElement, _ veri: XMLElement?) -> String {
         let ps = stil(p)
         let hiza = ["1": "center", "2": "right", "3": "justify"][ps["Alignment"] ?? ""] ?? "left"
-        let tab = ps["TabSet"].flatMap { sayi(String($0.split(separator: ":").first ?? "")) } ?? 36
-        var css = "text-align:\(hiza);tab-size:\(pt(tab))pt;"
-        for (k, ozellik) in [("LeftIndent", "margin-left"), ("RightIndent", "margin-right"),
-                             ("SpaceAbove", "margin-top"), ("SpaceBelow", "margin-bottom"),
-                             ("FirstLineIndent", "text-indent")] {
+        let sol = sayi(ps["LeftIndent"]) ?? 0
+        let ilk = sayi(ps["FirstLineIndent"]) ?? 0
+        let asili = max(sayi(ps["Hanging"]) ?? 0, 0)   // 2. satırdan itibaren içeri alınan miktar
+        let parcalar = self.parcalar(p, veri)
+        let durak = duraklar(ps["TabSet"])
+        // Satır yüksekliği UYAP'ta satırdaki en büyük yazıya göredir; kâğıttaki puntoyla aynı olsun diye
+        // paragraf puntosu en küçük parçanın puntosu alınır (en büyük parça satırı zaten büyütür).
+        var punto: Double?
+        for (t, c) in parcalar where t != "<img>" && !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let s = yazi(stil(c)).punto
+            punto = min(punto ?? s, s)
+        }
+        if punto == nil { punto = cocuklar(p).compactMap { sayi(stil($0)["size"]) }.first }
+        var css = "text-align:\(hiza);"
+        if let s = punto { css += "font-size:\(pt(s))pt;" }
+        css += "line-height:\(String(format: "%.3f", 1.15 * (1 + (sayi(ps["LineSpacing"]) ?? 0))));"
+        if sol + asili != 0 { css += "margin-left:\(pt(sol + asili))pt;" }
+        if ilk - asili != 0 { css += "text-indent:\(pt(ilk - asili))pt;" }
+        for (k, ozellik) in [("RightIndent", "margin-right"), ("SpaceAbove", "margin-top"), ("SpaceBelow", "margin-bottom")] {
             if let v = sayi(ps[k]) { css += "\(ozellik):\(pt(v))pt;" }
         }
+
+        // Parçaları sekme ve satır sonlarından bölüp her sekmenin gerçek genişliğini hesapla.
+        enum Jeton { case metin(String, [String: String]), sekme, resim(String, XMLElement) }
+        var jetonlar: [Jeton] = []
+        for (t, c) in parcalar {
+            if t == "<img>" { jetonlar.append(.resim(t, c)); continue }
+            let cs = stil(c)
+            for (i, par) in t.components(separatedBy: "\t").enumerated() {
+                if i > 0 { jetonlar.append(.sekme) }
+                if !par.isEmpty { jetonlar.append(.metin(par, cs)) }
+            }
+        }
+        func resimBoyu(_ c: XMLElement) -> (Double, Double)? {
+            guard let w = sayi(c.attribute(forName: "width")?.stringValue), let h = sayi(c.attribute(forName: "height")?.stringValue),
+                  w > 0, h > 0 else { return nil }
+            return (w, h)
+        }
         var html = ""
-        for (t, c) in parcalar(p, veri) {
-            if t == "<img>" {
+        var x = ilk   // satırdaki konum (soldaki girintiye göre)
+        for (i, j) in jetonlar.enumerated() {
+            switch j {
+            case .resim(_, let c):
                 let b64 = (c.attribute(forName: "imageData")?.stringValue ?? "").filter { !$0.isWhitespace }
                 guard !b64.isEmpty else { continue }
                 let tur = b64.hasPrefix("/9j") ? "image/jpeg" : b64.hasPrefix("R0lG") ? "image/gif" : "image/png"
-                html += "<img src=\"data:\(tur);base64,\(b64)\">"
-                continue
+                let boy = resimBoyu(c)
+                let st = boy.map { "width:\(pt($0.0))pt;height:\(pt($0.1))pt" } ?? "max-height:40pt"
+                html += "<img src=\"data:\(tur);base64,\(b64)\" style=\"\(st)\">"
+                x += boy?.0 ?? 0
+            case .metin(let t, let cs):
+                var rs = ""
+                if cs["bold"] == "true" { rs += "font-weight:bold;" }
+                if cs["italic"] == "true" { rs += "font-style:italic;" }
+                if cs["underline"] == "true" { rs += "text-decoration:underline;" }
+                if let s = sayi(cs["size"]) { rs += "font-size:\(pt(s))pt;" }
+                if let f = cs["family"], f != "Dialog", f != "Editor" { rs += "font-family:'\(kacis(f))',serif;" }
+                html += "<span style=\"\(rs)\">\(kacis(t))</span>"
+                if let n = t.lastIndex(of: "\n") { x = genislik(String(t[t.index(after: n)...]), cs) }   // yeni satır başı
+                else { x += genislik(t, cs) }
+            case .sekme:
+                // Sonraki durak: tanımlı duraklar; bittiyse (ya da hiç tanım yoksa) 72 puntoluk varsayılan adımlar.
+                var hedef = (floor(x / 72) + 1) * 72, tur = 0
+                if !durak.isEmpty {
+                    if let d = durak.first(where: { $0.0 > x + 0.01 }) { (hedef, tur) = d }
+                }
+                // Sağa/ortaya hizalı durakta, sonraki sekmeye ya da satır sonuna kadar olan yazı durağa göre dizilir.
+                var gelen = 0.0
+                if tur == 1 || tur == 2 {
+                    for k in jetonlar[(i + 1)...] {
+                        guard case .metin(let t, let cs) = k else { break }
+                        gelen += genislik(t, cs)
+                        if t.contains("\n") { break }
+                    }
+                }
+                let son = tur == 1 ? hedef - gelen : tur == 2 ? hedef - gelen / 2 : hedef
+                let bosluk = max(son - x, 0)
+                html += "<span style=\"display:inline-block;width:\(pt(bosluk))pt\"></span>"
+                x += bosluk
             }
-            let cs = stil(c)
-            var rs = ""
-            if cs["bold"] == "true" { rs += "font-weight:bold;" }
-            if cs["italic"] == "true" { rs += "font-style:italic;" }
-            if cs["underline"] == "true" { rs += "text-decoration:underline;" }
-            if let s = sayi(cs["size"]) { rs += "font-size:\(pt(s))pt;" }
-            if let f = cs["family"], f != "Dialog", f != "Editor" { rs += "font-family:'\(kacis(f))',serif;" }
-            html += "<span style=\"\(rs)\">\(kacis(t))</span>"
         }
         return "<p style=\"\(css)\">\(html.isEmpty ? "&nbsp;" : html)</p>"
     }
@@ -240,6 +326,15 @@ struct UDFBelge {
             if d.count == n, top > 0 { return d.map { String(format: "%.1f%%", $0 / top * 100) } }
         }
         return Array(repeating: nil, count: n)
+    }
+
+    /// Belgenin gövdesi. Yalnızca ilk sayfada görünen üst bilgi (stopPage="1": antet/logo) en başa konur;
+    /// 2. sayfadan itibaren tekrarlanan üst bilgi ile alt bilgi (sayfa no) gösterilmez.
+    func govde(_ kok: XMLElement) -> String {
+        let el = kok.elements(forName: "elements").first
+        let veri = kok.elements(forName: "data").first
+        let antet = el?.elements(forName: "header").first { $0.attribute(forName: "stopPage")?.stringValue == "1" }
+        return (antet.map { blok($0, veri) + "\n" } ?? "") + blok(el, veri)
     }
 
     func blok(_ dugum: XMLElement?, _ veri: XMLElement?) -> String {
@@ -285,7 +380,7 @@ func udfHTML(_ veri: Data, baslik: String) throws -> String {
         let v = sayi(pf?.attribute(forName: k)?.stringValue) ?? 42.5
         return pt(max(v, 28)) + "pt"
     }.joined(separator: " ")
-    let govde = belge.blok(kok.elements(forName: "elements").first, kok.elements(forName: "data").first)
+    let govde = belge.govde(kok)
     return """
     <!DOCTYPE html><html lang="tr"><head><meta charset="utf-8"><title>\(kacis(baslik))</title><style>
     html { background: #8e8e93; }
@@ -293,8 +388,8 @@ func udfHTML(_ veri: Data, baslik: String) throws -> String {
     .sayfa { width: 595pt; min-height: 842pt; box-sizing: border-box; margin: 0 auto; padding: \(kenar);
              background: #fff; color: #000; box-shadow: 0 2px 10px rgba(0,0,0,.35);
              font-family: 'Times New Roman', serif; font-size: 12pt; }
-    p { margin: 0; white-space: pre-wrap; line-height: 1.2; }
-    img { max-height: 40pt; vertical-align: middle; }
+    p { margin: 0; white-space: pre-wrap; line-height: 1.15; }
+    img { vertical-align: middle; }
     table { width: 100%; border-collapse: collapse; }
     td { vertical-align: top; }
     td p { margin-left: 3pt; margin-right: 1pt; }
